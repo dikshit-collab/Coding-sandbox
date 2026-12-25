@@ -5,7 +5,20 @@ on:
 jobs:
   apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v4
+      - name: Keep one signing key, so updates keep app data
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -keystore debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname CN=Test
+            git config user.name build
+            git config user.email build@users.noreply.github.com
+            git add debug.keystore
+            git commit -m "Add signing key"
+            git push
+          fi
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: gradle/actions/setup-gradle@v4
@@ -29,6 +42,7 @@ jobs:
           android {
             namespace 'test.sandbox'
             compileSdk 34
+            signingConfigs { debug { storeFile rootProject.file('debug.keystore'); storePassword 'android'; keyAlias 'androiddebugkey'; keyPassword 'android' } }
             defaultConfig { applicationId 'test.sandbox'; minSdk 29; targetSdk 28; versionCode 1; versionName '0.1' }
             compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
             kotlinOptions { jvmTarget = '17' }
@@ -159,8 +173,8 @@ jobs:
           sf.write("voice.wav", s, r)
           print("Audio seconds:", round(len(s) / r, 1), "Time taken:", round(time.time() - t, 1))
           """.trimIndent())
-              linux("set -e; cd /root; test -x v/bin/python || python3 -m venv v; v/bin/pip install kokoro-onnx soundfile; " +
-                "for f in kokoro-v1.0.int8.onnx voices-v1.0.bin; do test -f \$f || { curl -fL -o \$f.part https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/\$f && mv \$f.part \$f; }; done; v/bin/python voice.py")
+              linux("set -e; cd /root; python3 -m pip --version || apt-get install -y --no-install-recommends python3-pip; python3 -m pip install --break-system-packages kokoro-onnx soundfile; " +
+                "for f in kokoro-v1.0.int8.onnx voices-v1.0.bin; do test -f \$f || { curl -fL -o \$f.part https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/\$f && mv \$f.part \$f; }; done; python3 voice.py")
               export("voice.wav", "audio/wav")
             }
 
