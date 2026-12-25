@@ -1,0 +1,194 @@
+name: Build test APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/test/sandbox app/src/main/assets
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application' version '8.5.2' apply false
+            id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+          android {
+            namespace 'test.sandbox'
+            compileSdk 34
+            defaultConfig { applicationId 'test.sandbox'; minSdk 29; targetSdk 28; versionCode 1; versionName '0.1' }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+            kotlinOptions { jvmTarget = '17' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="Sandbox Test" android:theme="@android:style/Theme.DeviceDefault.Light">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/test/sandbox/MainActivity.kt <<'EOF'
+          package test.sandbox
+
+          import android.app.Activity
+          import android.content.ContentValues
+          import android.os.*
+          import android.provider.MediaStore
+          import android.view.WindowManager
+          import android.widget.*
+          import java.io.File
+          import java.net.URL
+          import java.security.MessageDigest
+
+          class MainActivity : Activity() {
+            private lateinit var log: TextView
+            private val buttons = mutableListOf<Button>()
+            private val bin by lazy { File(filesDir, "bin") }
+            private val root by lazy { File(filesDir, "ubuntu") }
+
+            override fun onCreate(state: Bundle?) {
+              super.onCreate(state)
+              window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+              val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 32, 32, 32) }
+              fun button(name: String, work: () -> Unit) = Button(this).also { b ->
+                b.text = name
+                b.setOnClickListener { task(work) }
+                buttons.add(b); box.addView(b)
+              }
+              button("1. Set up Linux") { setup() }
+              button("2. Run Python") { linux("python3 -c 'print(\"Python works\", 6*7)'") }
+              button("3. Make test video") {
+                linux("ffmpeg -y -f lavfi -i testsrc=size=720x1280:rate=24 -t 10 -c:v libx264 -preset veryfast -pix_fmt yuv420p /root/test.mp4")
+                export("test.mp4", "video/mp4")
+              }
+              button("4. Test Kokoro voice") { voice() }
+              log = TextView(this).apply { setTextIsSelectable(true) }
+              box.addView(log)
+              setContentView(ScrollView(this).apply { addView(box) })
+              say("64-bit: ${Build.SUPPORTED_64_BIT_ABIS.joinToString()}")
+              say("Free space: ${filesDir.usableSpace / 1_000_000_000} GB")
+            }
+
+            private fun say(s: String) = runOnUiThread { log.text = (log.text.toString() + s + "\n").takeLast(6000) }
+
+            private fun task(work: () -> Unit) {
+              buttons.forEach { it.isEnabled = false }
+              Thread {
+                val start = SystemClock.elapsedRealtime()
+                try { work(); say("DONE in ${(SystemClock.elapsedRealtime() - start) / 1000} s") }
+                catch (e: Exception) { say("FAILED: ${e.message}") }
+                runOnUiThread { buttons.forEach { it.isEnabled = true } }
+              }.start()
+            }
+
+            private fun proot(args: List<String>): Int {
+              val tmp = File(filesDir, "tmp").apply { mkdirs() }
+              val pb = ProcessBuilder(listOf("$bin/proot") + args).redirectErrorStream(true)
+              pb.environment().putAll(mapOf("LD_LIBRARY_PATH" to "$bin", "PROOT_LOADER" to "$bin/loader", "PROOT_TMP_DIR" to "$tmp"))
+              val p = pb.start()
+              p.inputStream.bufferedReader().forEachLine { say(it) }
+              return p.waitFor()
+            }
+
+            private fun linux(cmd: String) {
+              check(File(filesDir, "ready").exists()) { "Tap button 1 first" }
+              val code = proot(listOf("-0", "--link2symlink", "--kill-on-exit", "-r", "$root", "-b", "/dev", "-b", "/proc", "-b", "/sys", "-w", "/root",
+                "/usr/bin/env", "-i", "HOME=/root", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "/bin/bash", "-c", cmd))
+              check(code == 0) { "Command ended with code $code" }
+            }
+
+            private fun setup() {
+              bin.mkdirs()
+              for (name in assets.list("proot")!!) {
+                val f = File(bin, name)
+                assets.open("proot/$name").use { i -> f.outputStream().use { i.copyTo(it) } }
+                f.setExecutable(true)
+              }
+              if (!File(filesDir, "unpacked").exists()) {
+                val base = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/"
+                val line = URL(base + "SHA256SUMS").readText().lines().last { it.endsWith("base-arm64.tar.gz") }
+                val name = line.substringAfterLast(' ').removePrefix("*")
+                val tar = File(filesDir, name)
+                say("Downloading $name")
+                URL(base + name).openStream().use { i -> tar.outputStream().use { i.copyTo(it) } }
+                val hash = MessageDigest.getInstance("SHA-256").digest(tar.readBytes()).joinToString("") { "%02x".format(it) }
+                check(line.startsWith(hash)) { "Download damaged, try again" }
+                say("Unpacking...")
+                root.mkdirs()
+                proot(listOf("-0", "--link2symlink", "/system/bin/tar", "-xzf", "$tar", "-C", "$root"))
+                check(File(root, "usr/bin/bash").exists()) { "Unpack failed" }
+                tar.delete()
+                File(filesDir, "unpacked").createNewFile()
+              }
+              File(root, "etc/resolv.conf").apply { delete(); writeText("nameserver 8.8.8.8\n") }
+              File(root, "etc/apt/apt.conf.d/99root").writeText("APT::Sandbox::User \"root\";\n")
+              File(filesDir, "ready").createNewFile()
+              try {
+                linux("export DEBIAN_FRONTEND=noninteractive; dpkg --configure -a; apt-get update && apt-get install -y --no-install-recommends python3 python3-venv ffmpeg curl ca-certificates")
+              } catch (e: Exception) { File(filesDir, "ready").delete(); throw e }
+            }
+
+            private fun voice() {
+              File(root, "root").mkdirs()
+              File(root, "root/voice.py").writeText("""
+          import time, soundfile as sf
+          from kokoro_onnx import Kokoro
+          k = Kokoro("kokoro-v1.0.int8.onnx", "voices-v1.0.bin")
+          t = time.time()
+          s, r = k.create("Hello! This voice was made completely on your phone.", voice="af_heart", lang="en-us")
+          sf.write("voice.wav", s, r)
+          print("Audio seconds:", round(len(s) / r, 1), "Time taken:", round(time.time() - t, 1))
+          """.trimIndent())
+              linux("set -e; cd /root; test -x v/bin/python || python3 -m venv v; v/bin/pip install kokoro-onnx soundfile; " +
+                "for f in kokoro-v1.0.int8.onnx voices-v1.0.bin; do test -f \$f || { curl -fL -o \$f.part https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/\$f && mv \$f.part \$f; }; done; v/bin/python voice.py")
+              export("voice.wav", "audio/wav")
+            }
+
+            private fun export(name: String, mime: String) {
+              val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+              }
+              val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)!!
+              contentResolver.openOutputStream(uri)!!.use { o -> File(root, "root/$name").inputStream().use { it.copyTo(o) } }
+              say("Saved to Downloads: $name")
+            }
+          }
+          EOF
+      - name: Add PRoot (from Termux packages)
+        run: |
+          repo=https://packages.termux.dev/apt/termux-main
+          curl -fsSL $repo/dists/stable/main/binary-aarch64/Packages -o Packages
+          for p in proot libtalloc libandroid-shmem; do
+            f=$(awk -v p=$p '$1=="Package:"{x=($2==p)} x && $1=="Filename:"{print $2}' Packages)
+            curl -fsSL "$repo/$f" -o $p.deb
+            dpkg-deb -x $p.deb x
+          done
+          u=x/data/data/com.termux/files/usr
+          mkdir -p app/src/main/assets/proot
+          cp -L $u/bin/proot $u/libexec/proot/loader $u/lib/libtalloc.so.2 $u/lib/libandroid-shmem.so app/src/main/assets/proot/
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-test-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
